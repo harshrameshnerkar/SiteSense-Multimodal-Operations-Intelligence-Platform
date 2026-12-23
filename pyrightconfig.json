@@ -1,0 +1,15 @@
+{
+  "include": [
+    "backend",
+    "legacy/database_sql",
+    "agentic",
+    "genai"
+  ],
+  "extraPaths": [
+    ".",
+    "backend",
+    "legacy/database_sql"
+  ],
+  "reportMissingImports": "none",
+  "reportMissingTypeStubs": false
+}

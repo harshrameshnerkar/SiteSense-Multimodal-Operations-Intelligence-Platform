@@ -1,0 +1,48 @@
+# ==============================================================================
+# SiteSense — Python Dependencies (Training & Standalone ML Scripts)
+# NOTE: The running backend app uses backend/requirements.txt (canonical).
+# ==============================================================================
+
+# ── YOLO Detection, Training & Dataset Tools ──────────────────────────────────
+ultralytics>=8.3.0
+opencv-python>=4.9.0
+numpy>=1.26.0
+PyYAML>=6.0
+pillow>=10.0.0
+matplotlib>=3.8.0
+pandas>=2.0.0
+tqdm>=4.66.0
+
+# ── Video Analytics, Spatial Zones, Tracking & Microservice ───────────────────
+shapely>=2.0.0
+fastapi>=0.110.0
+uvicorn>=0.30.0
+pydantic>=2.0.0
+pydantic-settings>=2.2.0,<3.0.0
+streamlit>=1.35.0
+fpdf2>=2.7.0
+pytest>=8.0.0
+
+# ── OCR, Multilingual Sign Translation & Site Text Intelligence ───────────────
+paddleocr>=3.0.0
+paddlepaddle>=3.0.0
+paddlex[ocr-core]>=3.0.0
+zxing-cpp>=2.2.0         # QR code & barcode decoding (fast, no Java needed)
+easyocr>=1.7.0           # Fallback OCR engine
+deep-translator>=1.11.0
+requests>=2.31.0
+pytest-cov>=4.1.0
+
+# ── GenAI, Document Extraction, PDF & Ingestion ───────────────────────────────
+pypdf>=7.1.1
+
+# ── Backend API, Database & Agentic Layer ─────────────────────────────────────
+psycopg2-binary>=2.9.9
+sqlalchemy>=2.0.0
+python-dotenv>=1.0.0
+groq>=0.18.0
+jsonschema>=4.20.0
+python-multipart>=0.0.9
+
+# Note: torch & torchvision are installed automatically by ultralytics.
+# For CUDA GPU support, install from https://pytorch.org/get-started/locally/

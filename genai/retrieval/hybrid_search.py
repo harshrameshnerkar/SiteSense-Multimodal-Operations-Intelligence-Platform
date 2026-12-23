@@ -1,0 +1,662 @@
+
+from collections import defaultdict
+from pathlib import Path
+import sys
+from typing import Dict, List, Tuple
+import re
+import time
+
+_BACKEND_DIR = str(Path(__file__).resolve().parents[2] / "backend")
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+from app.config.settings import get_settings as _get_settings
+from agentic.tracing_bridge import trace_span
+from genai.retrieval.bm25_search import BM25Search
+from genai.retrieval.pgvector_search import semantic_search
+from genai.retrieval.policy_scope import filter_authorized_chunks
+from genai.retrieval.reranker import CrossEncoderReranker
+from genai.retrieval.query_analyzer import QueryAnalyzer
+
+
+# ==================================================
+# CONFIGURATION (defaults backed by centralized Settings)
+# ==================================================
+
+_SETTINGS = _get_settings()
+RRF_K = _SETTINGS.RETRIEVAL_RRF_K
+
+CANDIDATE_COUNT = _SETTINGS.RETRIEVAL_CANDIDATE_COUNT
+KEYWORD_CANDIDATE_COUNT = _SETTINGS.RETRIEVAL_KEYWORD_CANDIDATE_COUNT
+
+DEFAULT_TOP_K = _SETTINGS.RETRIEVAL_TOP_K
+EXPANDED_MAX_VARIANTS = _SETTINGS.RETRIEVAL_EXPANDED_MAX_VARIANTS
+
+
+# ==================================================
+# QUERY EXPANSION
+# ==================================================
+
+class QueryExpander:
+    """
+    Deterministic query expansion using domain terminology.
+
+    Generates additional search formulations without
+    requiring an external LLM or API.
+    """
+
+    EXPANSION_TERMS = {
+
+        "incidents": [
+            "workplace accident reporting procedure",
+            "incident investigation and corrective actions",
+        ],
+
+        "near misses": [
+            "workplace incident reporting",
+            "hazard notification and investigation procedure",
+        ],
+
+        "forklift": [
+            "powered industrial truck operator safety",
+            "forklift operating procedures and precautions",
+        ],
+
+        "ppe": [
+            "personal protective equipment requirements",
+            "protective equipment selection inspection maintenance",
+        ],
+
+        "incident": [
+            "workplace accident reporting procedure",
+            "near miss notification and investigation",
+        ],
+
+        "near miss": [
+            "workplace incident reporting",
+            "hazard and accident investigation procedure",
+        ],
+
+        "chemical": [
+            "hazardous substance handling and storage",
+            "chemical safety precautions and spill response",
+        ],
+
+        "chemicals": [
+            "hazardous substance handling and storage",
+            "chemical safety precautions and spill response",
+        ],
+
+        "handling chemicals": [
+            "chemical handling procedures and precautions",
+            "hazardous substance storage and spill response",
+        ],
+
+        "electrical": [
+            "electrical hazard control and equipment inspection",
+            "electrical isolation and lockout procedures",
+        ],
+
+        "manual handling": [
+            "safe lifting and carrying procedures",
+            "moving heavy materials ergonomic precautions",
+        ],
+
+        "pedestrian": [
+            "pedestrian walkway segregation",
+            "vehicle and pedestrian traffic management",
+        ],
+
+        "evacuation": [
+            "emergency evacuation procedure",
+            "emergency exits assembly points and alarms",
+        ],
+    }
+
+    def expand(
+        self,
+        query: str,
+        max_variants: int = EXPANDED_MAX_VARIANTS,
+    ) -> List[str]:
+
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Query cannot be empty.")
+
+        if (
+            not isinstance(max_variants, int)
+            or isinstance(max_variants, bool)
+            or max_variants < 1
+        ):
+            raise ValueError(
+                "max_variants must be a positive integer."
+            )
+
+        normalized = query.lower().strip()
+
+        variants = []
+        seen = {normalized}
+
+        for keyword, expansions in self.EXPANSION_TERMS.items():
+
+            pattern = rf"\b{re.escape(keyword)}\b"
+
+            if re.search(pattern, normalized):
+
+                for expansion in expansions:
+
+                    candidate = f"{query} {expansion}"
+                    candidate_key = candidate.lower()
+
+                    if candidate_key not in seen:
+
+                        variants.append(candidate)
+                        seen.add(candidate_key)
+
+                    if len(variants) >= max_variants:
+                        return variants
+
+        return variants
+
+
+# ==================================================
+# RECIPROCAL RANK FUSION
+# ==================================================
+
+def reciprocal_rank_fusion(
+    ranked_lists,
+    top_k: int = DEFAULT_TOP_K,
+    rrf_k: int = RRF_K,
+) -> List[Dict]:
+    """
+    Combine multiple ranked lists using Reciprocal Rank Fusion.
+
+    Supports large candidate pools generated by expanded
+    queries.
+
+    Each retrieval source must have a unique name.
+
+    Example:
+        ("dense", dense_results)
+        ("bm25", bm25_results)
+        ("original_dense", original_dense_results)
+        ("expanded_1_bm25", expanded_bm25_results)
+    """
+
+    if (
+        not isinstance(top_k, int)
+        or isinstance(top_k, bool)
+        or top_k < 1
+    ):
+        raise ValueError(
+            "top_k must be a positive integer."
+        )
+
+    if (
+        not isinstance(rrf_k, int)
+        or isinstance(rrf_k, bool)
+        or rrf_k < 1
+    ):
+        raise ValueError(
+            "rrf_k must be a positive integer."
+        )
+
+    scores = defaultdict(float)
+    documents = {}
+    source_ranks = defaultdict(dict)
+
+    for source_name, ranked_list in ranked_lists:
+
+        for rank, result in enumerate(ranked_list, start=1):
+
+            chunk_id = result["chunk_id"]
+
+            scores[chunk_id] += 1.0 / (rrf_k + rank)
+
+            source_ranks[chunk_id][source_name] = rank
+
+            if chunk_id not in documents:
+                documents[chunk_id] = result.copy()
+            else:
+                for key in ("similarity", "bm25_score", "section_heading", "file_path", "document_title"):
+                    if key not in documents[chunk_id] and result.get(key) is not None:
+                        documents[chunk_id][key] = result[key]
+
+    ranked_chunks = sorted(
+        scores.items(),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+
+    fused_results = []
+
+    for chunk_id, score in ranked_chunks[:top_k]:
+
+        result = documents[chunk_id].copy()
+
+        result["rrf_score"] = score
+
+        result["source_ranks"] = (
+            source_ranks[chunk_id].copy()
+        )
+
+        # Backward compatibility with standard hybrid search.
+        result["dense_rank"] = (
+            source_ranks[chunk_id].get("dense")
+        )
+
+        result["bm25_rank"] = (
+            source_ranks[chunk_id].get("bm25")
+        )
+
+        fused_results.append(result)
+
+    return fused_results
+
+
+# ==================================================
+# ADAPTIVE HYBRID SEARCH
+# ==================================================
+
+class HybridSearch:
+
+    def __init__(self):
+
+        print("Initializing BM25 search...")
+        self.bm25 = BM25Search()
+
+        print("Initializing query analyzer...")
+        self.query_analyzer = QueryAnalyzer()
+
+        print("Initializing query expander...")
+        self.query_expander = QueryExpander()
+
+        print("Initializing cross-encoder reranker...")
+        self.reranker = CrossEncoderReranker()
+
+        print("Hybrid retrieval initialized.")
+
+    # --------------------------------------------------
+    # RETRIEVE ONE QUERY
+    # --------------------------------------------------
+
+    def _retrieve_one_query(
+        self,
+        query: str,
+        candidate_count: int,
+        source_prefix: str = "",
+        all_sites: bool = False,
+        allowed_site_ids=None,
+        require_explicit_site: bool = False,
+        company_id: str | None = None,
+        require_explicit_company: bool = False,
+    ) -> List[Tuple[str, list]]:
+        """Execute both Dense pgvector and BM25 keyword retrieval for one query."""
+
+        with trace_span(
+            "retrieval",
+            "retrieval.dense_pgvector",
+            {"candidate_count": candidate_count, "prefix": source_prefix or "primary"},
+        ) as dense_span:
+            try:
+                dense_results = semantic_search(
+                    query=query,
+                    top_k=candidate_count,
+                    company_id=company_id,
+                )
+            except TypeError:
+                dense_results = semantic_search(
+                    query=query,
+                    top_k=candidate_count,
+                )
+            if dense_span is not None:
+                dense_span.set_attribute("hits", len(dense_results))
+
+        with trace_span(
+            "retrieval",
+            "retrieval.bm25",
+            {"candidate_count": candidate_count, "prefix": source_prefix or "primary"},
+        ) as bm25_span:
+            if self.bm25 is not None:
+                try:
+                    bm25_results = self.bm25.search(
+                        query=query,
+                        top_k=candidate_count,
+                        company_id=company_id,
+                    )
+                except TypeError:
+                    bm25_results = self.bm25.search(
+                        query=query,
+                        top_k=candidate_count,
+                    )
+            else:
+                bm25_results = []
+            if bm25_span is not None:
+                bm25_span.set_attribute("hits", len(bm25_results))
+
+        scope_kwargs = {
+            "all_sites": all_sites,
+            "allowed_site_ids": allowed_site_ids,
+            "require_explicit_site": require_explicit_site,
+            "company_id": company_id,
+            "require_explicit_company": require_explicit_company,
+        }
+        dense_results = filter_authorized_chunks(dense_results, **scope_kwargs)
+        bm25_results = filter_authorized_chunks(bm25_results, **scope_kwargs)
+
+        if source_prefix:
+            dense_source = f"{source_prefix}_dense"
+            bm25_source = f"{source_prefix}_bm25"
+        else:
+            dense_source = "dense"
+            bm25_source = "bm25"
+
+        return [
+            (dense_source, dense_results),
+            (bm25_source, bm25_results),
+        ]
+
+    # --------------------------------------------------
+    # MAIN SEARCH
+    # --------------------------------------------------
+
+    def search(
+        self,
+        query: str,
+        top_k: int | None = None,
+        strategy: str = None,
+        *,
+        all_sites: bool = False,
+        allowed_site_ids=None,
+        require_explicit_site: bool = False,
+        company_id: str | None = None,
+        require_explicit_company: bool = False,
+    ) -> List[Dict]:
+        s = _get_settings()
+        if top_k is None:
+            top_k = s.RETRIEVAL_TOP_K
+
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Query cannot be empty.")
+
+        if (
+            not isinstance(top_k, int)
+            or isinstance(top_k, bool)
+            or not 1 <= top_k <= 100
+        ):
+            raise ValueError(
+                "top_k must be between 1 and 100."
+            )
+
+        if strategy is not None and not isinstance(strategy, str):
+            raise ValueError("strategy must be a string or None.")
+
+        start_time = time.perf_counter()
+
+        # 1. Analyze the original query.
+        analysis = self.query_analyzer.analyze(query)
+
+        # 2. Select retrieval strategy.
+        selected_strategy = (
+            strategy.strip().upper()
+            if strategy and strategy.strip()
+            else analysis["strategy"]
+        )
+
+        allowed_strategies = {
+            "STANDARD",
+            "KEYWORD_FOCUSED",
+            "EXPANDED",
+        }
+
+        if selected_strategy not in allowed_strategies:
+
+            raise ValueError(
+                f"Unsupported strategy: {selected_strategy}"
+            )
+
+        print("\n========== ADAPTIVE RETRIEVAL ==========")
+        print("Original query:", query)
+        print("Selected strategy:", selected_strategy)
+
+        ranked_lists = []
+        variants = []
+
+        # --------------------------------------------------
+        # STRATEGY 1: STANDARD
+        # --------------------------------------------------
+
+        if selected_strategy == "STANDARD":
+
+            ranked_lists.extend(
+                self._retrieve_one_query(
+                    query=query,
+                    candidate_count=s.RETRIEVAL_CANDIDATE_COUNT,
+                    all_sites=all_sites,
+                    allowed_site_ids=allowed_site_ids,
+                    require_explicit_site=require_explicit_site,
+                    company_id=company_id,
+                    require_explicit_company=require_explicit_company,
+                )
+            )
+
+        # --------------------------------------------------
+        # STRATEGY 2: KEYWORD-FOCUSED
+        # --------------------------------------------------
+
+        elif selected_strategy == "KEYWORD_FOCUSED":
+
+            ranked_lists.extend(
+                self._retrieve_one_query(
+                    query=query,
+                    candidate_count=s.RETRIEVAL_KEYWORD_CANDIDATE_COUNT,
+                    source_prefix="keyword",
+                    all_sites=all_sites,
+                    allowed_site_ids=allowed_site_ids,
+                    require_explicit_site=require_explicit_site,
+                    company_id=company_id,
+                    require_explicit_company=require_explicit_company,
+                )
+            )
+
+        # --------------------------------------------------
+        # STRATEGY 3: EXPANDED
+        # --------------------------------------------------
+
+        elif selected_strategy == "EXPANDED":
+
+            variants = self.query_expander.expand(query)
+
+            all_queries = [query] + variants
+
+            print(
+                "Generated query variants:",
+                len(variants),
+            )
+
+            for index, search_query in enumerate(all_queries):
+
+                if index == 0:
+                    prefix = "original"
+                else:
+                    prefix = f"expanded_{index}"
+
+                ranked_lists.extend(
+                    self._retrieve_one_query(
+                        query=search_query,
+                        candidate_count=s.RETRIEVAL_CANDIDATE_COUNT,
+                        source_prefix=prefix,
+                        all_sites=all_sites,
+                        allowed_site_ids=allowed_site_ids,
+                        require_explicit_site=require_explicit_site,
+                        company_id=company_id,
+                        require_explicit_company=require_explicit_company,
+                    )
+                )
+
+        # --------------------------------------------------
+        # RECIPROCAL RANK FUSION
+        # --------------------------------------------------
+
+        # Each retrieval source contributes at most
+        # candidate_count unique candidates.
+        #
+        # Therefore this is a safe upper bound for the
+        # number of unique candidates before fusion.
+
+        candidate_count = s.RETRIEVAL_CANDIDATE_COUNT
+        keyword_candidate_count = s.RETRIEVAL_KEYWORD_CANDIDATE_COUNT
+        rrf_k = s.RETRIEVAL_RRF_K
+
+        fusion_candidate_limit = (
+            candidate_count * len(ranked_lists)
+            if selected_strategy == "EXPANDED"
+            else (
+                keyword_candidate_count * len(ranked_lists) // 2
+                if selected_strategy == "KEYWORD_FOCUSED"
+                else candidate_count
+            )
+        )
+
+        fused_results = reciprocal_rank_fusion(
+            ranked_lists=ranked_lists,
+            top_k=max(1, fusion_candidate_limit),
+            rrf_k=rrf_k,
+        )
+
+        print("Retrieval sources:", len(ranked_lists))
+        print("Fused candidates:", len(fused_results))
+
+        # --------------------------------------------------
+        # CROSS-ENCODER RERANKING
+        # --------------------------------------------------
+
+        with trace_span(
+            "retrieval",
+            "retrieval.cross_encoder_rerank",
+            {"candidate_count": len(fused_results), "top_k": top_k},
+        ) as rerank_span:
+            reranked_results = self.reranker.rerank(
+                query=query,
+                documents=fused_results,
+                top_k=top_k,
+            )
+            if rerank_span is not None:
+                rerank_span.set_attribute("final_hits", len(reranked_results))
+
+        reranked_results = filter_authorized_chunks(
+            reranked_results,
+            all_sites=all_sites,
+            allowed_site_ids=allowed_site_ids,
+            require_explicit_site=require_explicit_site,
+            company_id=company_id,
+            require_explicit_company=require_explicit_company,
+        )
+
+        elapsed_ms = (
+            time.perf_counter() - start_time
+        ) * 1000
+
+        # --------------------------------------------------
+        # TRACE METADATA
+        # --------------------------------------------------
+
+        for result in reranked_results:
+
+            result["retrieval_strategy"] = selected_strategy
+
+            result["query_variants"] = variants.copy()
+
+            result["retrieval_latency_ms"] = round(
+                elapsed_ms,
+                2,
+            )
+
+            result["retrieval_source_count"] = len(
+                ranked_lists
+            )
+
+            result["fusion_candidate_count"] = len(
+                fused_results
+            )
+
+        print("Final results:", len(reranked_results))
+
+        print(
+            "Retrieval latency:",
+            round(elapsed_ms, 2),
+            "ms",
+        )
+
+        return reranked_results
+
+
+# ==================================================
+# INTERACTIVE TESTING
+# ==================================================
+
+def main():
+
+    search_engine = HybridSearch()
+
+    query = input(
+        "\nEnter your question: "
+    ).strip()
+
+    if not query:
+
+        print("Please enter a valid question.")
+        return
+
+    results = search_engine.search(
+        query=query,
+        top_k=DEFAULT_TOP_K,
+    )
+
+    print(
+        "\n========== ADAPTIVE HYBRID RESULTS =========="
+    )
+
+    for rank, result in enumerate(results, start=1):
+
+        print(f"\nRank: {rank}")
+
+        print("Chunk:", result["chunk_id"])
+        print("Document:", result["document_id"])
+        print("Source:", result["source_file"])
+        print("Page:", result["page_number"])
+
+        print("Dense Rank:", result.get("dense_rank"))
+        print("BM25 Rank:", result.get("bm25_rank"))
+
+        print(
+            "RRF Score:",
+            round(result["rrf_score"], 6),
+        )
+
+        print(
+            "Rerank Score:",
+            round(result["rerank_score"], 4),
+        )
+
+        print(
+            "Strategy:",
+            result["retrieval_strategy"],
+        )
+
+        print(
+            "Retrieval Sources:",
+            result["retrieval_source_count"],
+        )
+
+        print(
+            "Fusion Candidates:",
+            result["fusion_candidate_count"],
+        )
+
+        print("Content:", result["text"][:600])
+
+        print("-" * 70)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,31 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: sitesense-redis
+    restart: unless-stopped
+    # Host-run backend uses localhost; Redis is inaccessible off-host.
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: alpine/minio:latest-release
+    container_name: sitesense-minio
+    user: "0:0"
+    restart: unless-stopped
+    ports:
+      - "9000:9000" # MinIO S3 API endpoint
+      - "9001:9001" # MinIO Web Console
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+
+volumes:
+  minio_data:

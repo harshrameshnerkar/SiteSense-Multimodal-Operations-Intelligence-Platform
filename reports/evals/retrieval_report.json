@@ -1,0 +1,26 @@
+{
+  "name": "retrieval",
+  "generated_at": "2026-12-23T12:44:52.400787+00:00",
+  "duration_seconds": 0.0,
+  "threshold": null,
+  "threshold_metric": "recall_at_k",
+  "threshold_passed": null,
+  "accuracy": null,
+  "accuracy_denominator": 0,
+  "passed": 0,
+  "failed": 0,
+  "skipped": 0,
+  "invalid": 0,
+  "evaluated": 0,
+  "total": 0,
+  "metrics": {
+    "recall_at_k": null,
+    "top1_accuracy": null,
+    "mrr": null,
+    "metric_availability": "unavailable"
+  },
+  "notes": [
+    "Retrieval engine unavailable; no metrics were computed (RuntimeError: Knowledge base has no indexed policy chunks.)."
+  ],
+  "outcomes": []
+}

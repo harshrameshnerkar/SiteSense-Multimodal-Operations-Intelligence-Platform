@@ -1,0 +1,36 @@
+{
+  "reports": {
+    "router": {
+      "accuracy": 1.0,
+      "accuracy_denominator": 13,
+      "threshold": 80.0,
+      "threshold_passed": true,
+      "passed": 13,
+      "failed": 0,
+      "skipped": 0,
+      "invalid": 0
+    },
+    "retrieval": {
+      "accuracy": null,
+      "accuracy_denominator": 0,
+      "threshold": null,
+      "threshold_passed": null,
+      "passed": 0,
+      "failed": 0,
+      "skipped": 0,
+      "invalid": 0
+    },
+    "vision_dataset": {
+      "accuracy": 1.0,
+      "accuracy_denominator": 9,
+      "threshold": null,
+      "threshold_passed": null,
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0,
+      "invalid": 0
+    }
+  },
+  "any_threshold_failed": false,
+  "any_invalid_cases": false
+}
